@@ -38,7 +38,7 @@ tbody tr[data-selected="true"]{background:#1d3358}
 .bar i{display:block;height:100%;background:var(--acc)}
 .status{display:inline-block;padding:2px 8px;border-radius:20px;font-size:12px;background:#0a1120;border:1px solid var(--line);white-space:nowrap}
 .status.live{color:var(--pos)}.status.pre{color:var(--acc)}
-.model{padding:18px}.model h2{margin:0 0 6px;font-size:18px}.model p{margin:6px 0;color:var(--mut)}
+.model{padding:18px}.model h2{margin:0 0 6px;font-size:18px}.model h3{margin:16px 0 4px;font-size:15px}.model p{margin:6px 0;color:var(--mut)}
 .formula{background:#0a1120;border:1px solid var(--line);border-radius:8px;padding:12px 14px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;overflow-x:auto;white-space:pre-wrap;color:#d6e2f2}
 .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:12px}
 .kv div{background:#0a1120;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
@@ -58,6 +58,6 @@ tbody tr[data-selected="true"]{background:#1d3358}
 .steps li b{display:block;font-weight:600}.steps .cost{color:var(--mut);font-size:13px}
 .verdict{background:#0a1120;border:1px solid var(--line);border-radius:8px;padding:11px 13px;margin-top:12px;font-size:13.5px}
 .verdict b{color:var(--acc)}
-.peers{width:100%;font-size:13px}.peers td,.peers th{padding:6px 8px}
+.peers{width:100%;font-size:13px;display:block;overflow-x:auto}.peers td,.peers th{padding:6px 8px}
 .note{color:var(--mut);font-size:12.5px}
 @media(max-width:640px){.lede h1{font-size:22px}.field input{width:100%}.controls{flex-direction:column;align-items:stretch}.count{margin-left:0}}

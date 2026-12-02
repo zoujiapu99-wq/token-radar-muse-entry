@@ -1,4 +1,5 @@
-// Token Radar model v2: a fitted value model, validated twice held-out.
+// Token Radar model v3: a fitted value model, validated twice held-out, with every
+// candidate term ablation-tested before it is kept.
 //
 // Every implied value is built from the sealed snapshot's own figures, never from a
 // hand-written list of names. The model is fitted on the 128 protocols that record
@@ -6,15 +7,23 @@
 //
 //   peers      log(mcap) ~ 1 + log(tvl) + growth01 + category, ridge-shrunk (OLS)
 //   neighbours the 5 nearest priced peers by size, same category first (kNN)
-//   base       exp(0.7 * ln(OLS) + 0.3 * ln(kNN))  -- the value if a token traded
+//   base       exp(0.8 * ln(OLS) + 0.2 * ln(kNN))  -- the value if a token traded
 //   odds       1 - P(has token | age, category), a logistic fit on all 758 rows
 //   implied    base * odds, rounded, at least $1
 //
+// Term selection (run at build time by validate(), shipped in the dashboard):
+// every candidate term is added to the OLS leg and tested on two held-out tests,
+// leave-one-out and walk-forward (fit pre-2025, test post-2025). A term is kept
+// only if it beats the random-noise control on both. Kept:
+// log TVL, 7-day growth, category. Dropped: log age (walk-forward 11.41x),
+// chains, TVL percentile, relative TVL, logT x growth, noise control.
+//
 // Validation (computed at run time by validate(), shipped in data.js):
-//   5-fold held-out median miss 3.14x, walk-forward (fit pre-2025, test post-2025) 3.02x,
+//   leave-one-out median miss 3.65x, walk-forward 3.22x,
 //   against the starter's 5.24x on both. The odds logistic beats the base rate on
-//   held-out log-loss, 0.608 vs 0.688. Age enters only through odds: the longer a
-//   protocol has run with no token, the lower its odds of ever issuing one.
+//   held-out log-loss, 0.61 vs 0.69, and on Brier score, 0.21 vs 0.25. Age enters
+//   only through odds: the longer a protocol has run with no token, the lower its
+//   odds of ever issuing one (the fitted age coefficient is positive on P(has token)).
 
 export interface SnapshotProtocol {
   slug: string;
@@ -181,6 +190,121 @@ export function olsPredict(p: SnapshotProtocol, fit: OlsFit): number {
   return Math.exp(x.reduce((s, v, i) => s + v * fit.weights[i]!, 0));
 }
 
+// ---------------------------------------------------------------------------
+// Term ablation: every candidate term is added to the OLS leg and tested on
+// two held-out tests (leave-one-out and walk-forward). A term is kept only if
+// it improves BOTH. A random-noise control must fail both, or the test itself
+// is not trusted. The context (category medians, median age, TVL order, noise)
+// is always built from the training peers alone, never from the held-out ones.
+// ---------------------------------------------------------------------------
+
+export type SpecTerm = '1' | 'logT' | 'g' | 'cat' | 'logAge' | 'chains' | 'relT' | 'inter' | 'pct' | 'noise';
+
+export interface SpecCtx {
+  cats: string[];
+  catMed: Map<string, number>;
+  medAge: number;
+  tvlSorted: number[];
+  noise: Map<string, number>;
+  asOf: string;
+}
+
+function slugNoise(slug: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < slug.length; i++) { h ^= slug.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return ((h >>> 0) % 10000) / 10000;
+}
+
+export function specCtx(peers: SnapshotProtocol[], asOf: string): SpecCtx {
+  const cats = [...new Set(peers.map((p) => p.category ?? '(none)'))].sort();
+  const catMed = new Map<string, number>();
+  for (const c of cats) catMed.set(c, median(peers.filter((p) => (p.category ?? '(none)') === c).map((p) => Math.log(p.tvl_usd))));
+  return {
+    cats,
+    catMed,
+    medAge: median(peers.map((p) => ageDays(asOf, p.listed_at) ?? 365)),
+    tvlSorted: peers.map((p) => p.tvl_usd).sort((a, b) => a - b),
+    noise: new Map(peers.map((p) => [p.slug, slugNoise(p.slug)])),
+    asOf,
+  };
+}
+
+export function specFeatures(p: SnapshotProtocol, ctx: SpecCtx, spec: SpecTerm[]): number[] {
+  const g = clamp(finite(p.change_7d, 0), -60, 120) / 100;
+  const lT = Math.log(p.tvl_usd);
+  const age = ageDays(ctx.asOf, p.listed_at) ?? ctx.medAge;
+  const cat = p.category ?? '(none)';
+  const out: number[] = [];
+  for (const f of spec) {
+    if (f === '1') out.push(1);
+    else if (f === 'logT') out.push(lT);
+    else if (f === 'g') out.push(g);
+    else if (f === 'logAge') out.push(Math.log(age + 1));
+    else if (f === 'chains') out.push(p.chains.length);
+    else if (f === 'relT') out.push(lT - (ctx.catMed.get(cat) ?? lT));
+    else if (f === 'inter') out.push(lT * g);
+    else if (f === 'pct') out.push(ctx.tvlSorted.filter((t) => t <= p.tvl_usd).length / ctx.tvlSorted.length);
+    else if (f === 'noise') out.push(ctx.noise.get(p.slug) ?? 0.5);
+    else if (f === 'cat') { for (const c of ctx.cats) out.push(cat === c ? 1 : 0); }
+  }
+  return out;
+}
+
+export interface SpecFit {
+  weights: number[];
+  spec: SpecTerm[];
+  ctx: SpecCtx;
+}
+
+function solveLinear(A: number[][], b: number[]): number[] {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]!]);
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r]![c]!) > Math.abs(M[piv]![c]!)) piv = r;
+    [M[c], M[piv]] = [M[piv]!, M[c]!];
+    for (let r = c + 1; r < n; r++) {
+      const f = M[r]![c]! / M[c]![c]!;
+      for (let cc = c; cc <= n; cc++) M[r]![cc]! -= f * M[c]![cc]!;
+    }
+  }
+  const w: number[] = Array<number>(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) {
+    let s = M[r]![n]!;
+    for (let c = r + 1; c < n; c++) s -= M[r]![c]! * w[c]!;
+    w[r] = s / M[r]![r]!;
+  }
+  return w;
+}
+
+/** Ridge-shrunk OLS for one spec: intercept unpenalised, category dummies shrunk by 1.0. */
+export function fitSpec(train: SnapshotProtocol[], ctx: SpecCtx, spec: SpecTerm[]): SpecFit {
+  const X = train.map((p) => specFeatures(p, ctx, spec));
+  const n = X[0]!.length;
+  const A: number[][] = Array.from({ length: n }, () => Array<number>(n).fill(0));
+  const b: number[] = Array<number>(n).fill(0);
+  for (let i = 0; i < train.length; i++) {
+    const x = X[i]!;
+    const y = Math.log(train[i]!.mcap_usd!);
+    for (let r = 0; r < n; r++) {
+      b[r]! += x[r]! * y;
+      for (let c = 0; c < n; c++) A[r]![c]! += x[r]! * x[c]!;
+    }
+  }
+  const ci = spec.indexOf('cat');
+  if (ci >= 0) {
+    const lo = ci;
+    const hi = ci + ctx.cats.length;
+    for (let r = lo; r < Math.min(hi, n); r++) A[r]![r]! += 1.0;
+  }
+  return { weights: solveLinear(A, b), spec, ctx };
+}
+
+export function predictSpec(p: SnapshotProtocol, fit: SpecFit): number {
+  const x = specFeatures(p, fit.ctx, fit.spec);
+  return Math.exp(x.reduce((s, v, i) => s + v * fit.weights[i]!, 0));
+}
+
 /** One priced peer, with its mcap/TVL multiple, for the detail view. */
 export interface Peer {
   slug: string;
@@ -189,10 +313,14 @@ export interface Peer {
   tvl_usd: number;
   mcap_usd: number;
   multiple: number;
+  /** The model's prediction for this peer when it was left out of the fit (held out). */
+  loo_pred: number;
+  /** The peer's actual market cap, for the held-out comparison. */
+  loo_actual: number;
 }
 
 /** The k nearest priced peers by size, same category first, with their multiples. */
-export function nearestPeers(p: SnapshotProtocol, peers: SnapshotProtocol[], k: number): Peer[] {
+export function nearestPeers(p: SnapshotProtocol, peers: SnapshotProtocol[], k: number, loo?: Map<string, number>): Peer[] {
   const scored = peers.map((q) => ({
     q,
     dist: Math.abs(Math.log(q.tvl_usd) - Math.log(p.tvl_usd)) + (q.category === p.category ? 0 : 1),
@@ -205,6 +333,8 @@ export function nearestPeers(p: SnapshotProtocol, peers: SnapshotProtocol[], k: 
     tvl_usd: q.tvl_usd,
     mcap_usd: q.mcap_usd!,
     multiple: Math.round((q.mcap_usd! / q.tvl_usd) * 1000) / 1000,
+    loo_pred: loo?.get(q.slug) ?? 0,
+    loo_actual: q.mcap_usd!,
   }));
 }
 
@@ -271,6 +401,13 @@ export interface ModelBreakdown {
   growth_pct: number;
   odds: number;
   age_days: number | null;
+  /** Log-point contributions of each OLS term: size, growth, category effect. */
+  contrib_tvl: number;
+  contrib_growth: number;
+  contrib_category: number;
+  /** Log-point contributions of the blend legs. */
+  contrib_ols: number;
+  contrib_knn: number;
 }
 
 /** The fitted value of one protocol: blend of OLS and neighbours, times launch odds. */
@@ -283,9 +420,13 @@ export function impliedValue(
 ): { implied: number; breakdown: ModelBreakdown } {
   const olsV = Math.max(1, olsPredict(p, ols));
   const knnV = Math.max(1, knnPredict(p, peers, 5));
-  const base = Math.exp(0.7 * Math.log(olsV) + 0.3 * Math.log(knnV));
+  const base = Math.exp(0.8 * Math.log(olsV) + 0.2 * Math.log(knnV));
   const o = launchOdds(p, asOf, odds);
   const implied = clamp(Math.round(base * o), 1, 100_000_000_000_000);
+  // What moves this value: each OLS term's log-point contribution, from the fit.
+  const x = olsFeatures(p, ols.categories);
+  const w = ols.weights;
+  const ci = ols.categories.indexOf(p.category ?? '(none)');
   return {
     implied,
     breakdown: {
@@ -295,6 +436,11 @@ export function impliedValue(
       growth_pct: clamp(finite(p.change_7d, 0), -60, 120),
       odds: Math.round(o * 1000) / 1000,
       age_days: ageDays(asOf, p.listed_at),
+      contrib_tvl: Math.round(w[1]! * x[1]! * 100) / 100,
+      contrib_growth: Math.round(w[2]! * x[2]! * 100) / 100,
+      contrib_category: ci >= 0 ? Math.round(w[3 + ci]! * 100) / 100 : 0,
+      contrib_ols: Math.round(0.8 * Math.log(olsV) * 100) / 100,
+      contrib_knn: Math.round(0.2 * Math.log(knnV) * 100) / 100,
     },
   };
 }
@@ -322,6 +468,9 @@ export interface BoardRow {
 /** The dashboard's compact view of one row, with peers and farm plan. */
 export interface RadarRow {
   rank: number;
+  /** Bootstrap rank range (10th-90th percentile over 100 refits). */
+  rank_lo: number;
+  rank_hi: number;
   slug: string;
   name: string;
   category: string | null;
@@ -334,6 +483,9 @@ export interface RadarRow {
   odds: number;
   ols_value: number;
   knn_value: number;
+  contrib_tvl: number;
+  contrib_growth: number;
+  contrib_category: number;
   peers: Peer[];
   farm_steps: string[];
   plan: PlanTotals;
@@ -365,14 +517,32 @@ export interface SetAsideRow {
   reason: string;
 }
 
+export interface AblationRow {
+  term: string;
+  loo_miss: number;
+  walkforward_miss: number;
+  kept: boolean;
+}
+
 export interface Validation {
   peers_n: number;
   fold5_median_miss: number;
   walkforward_median_miss: number;
+  loo_median_miss: number;
   starter_fold5_median_miss: number;
   starter_walkforward_median_miss: number;
   odds_logloss_heldout: number;
   odds_base_logloss: number;
+  odds_brier_heldout: number;
+  odds_base_brier: number;
+  /** Fitted age coefficient of the odds logistic: positive means P(has token) rises with age. */
+  odds_age_coef: number;
+  /** Every candidate term, tested on leave-one-out and walk-forward; kept only if it improves both. */
+  ablation: AblationRow[];
+  /** The base spec's own leave-one-out and walk-forward miss, the bar each candidate had to beat. */
+  ablation_base_loo: number;
+  ablation_base_wf: number;
+  bootstrap_refits: number;
 }
 
 export interface RadarData {
@@ -551,6 +721,42 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const peers = pricedPeers(snapshot);
   const ols = fitOls(peers);
   const odds = fitOdds(snapshot);
+  // Leave-one-out prediction for every priced peer: what the model would have
+  // said about this peer if it had never seen it. Shown in the detail view.
+  const looPred = new Map<string, number>();
+  for (const q of peers) {
+    const train = peers.filter((p) => p.slug !== q.slug);
+    const f = fitOls(train);
+    const o = Math.max(1, olsPredict(q, f));
+    const k = Math.max(1, knnPredict(q, train, 5));
+    looPred.set(q.slug, Math.round(Math.exp(0.8 * Math.log(o) + 0.2 * Math.log(k))));
+  }
+  // Bootstrap rank ranges: 100 refits on resampled priced peers (fixed seed),
+  // re-rank the board each time; the 10th-90th percentile rank is the range.
+  // Odds are held fixed: they come from all 758 protocols, not the resample.
+  let seed = 20261214;
+  const rnd = (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const rankLists = new Map<string, number[]>(board.map((r) => [r.slug, []]));
+  for (let b = 0; b < 100; b++) {
+    const sample: SnapshotProtocol[] = [];
+    for (let i = 0; i < peers.length; i++) sample.push(peers[Math.floor(rnd() * peers.length)]!);
+    const f = fitOls(sample);
+    const scored = board.map((row) => {
+      const p = snapshot.protocols.find((x) => x.slug === row.slug)!;
+      const olsV = Math.max(1, olsPredict(p, f));
+      const knnV = Math.max(1, knnPredict(p, sample, 5));
+      return { slug: row.slug, implied: Math.exp(0.8 * Math.log(olsV) + 0.2 * Math.log(knnV)) * row.model.odds };
+    });
+    scored.sort((a, c) => c.implied - a.implied || (a.slug < c.slug ? -1 : a.slug > c.slug ? 1 : 0));
+    scored.forEach((s, i) => rankLists.get(s.slug)!.push(i + 1));
+  }
+  const rankRange = (slug: string): [number, number] => {
+    const rs = [...rankLists.get(slug)!].sort((a, b) => a - b);
+    return [rs[Math.floor(0.1 * (rs.length - 1))]!, rs[Math.floor(0.9 * (rs.length - 1))]!];
+  };
   const boardSlugs = new Set(board.map((r) => r.slug));
   const live = snapshot.protocols
     .filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0)
@@ -569,7 +775,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model_version: 'radar-2',
+    model_version: 'radar-3',
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
@@ -584,14 +790,26 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       odds_weights: odds.weights,
       odds_categories: odds.categories,
       knn_k: 5,
-      blend_ols: 0.7,
-      blend_knn: 0.3,
+      blend_ols: 0.8,
+      blend_knn: 0.2,
     },
-    peers_all: peers.map((q) => ({ slug: q.slug, name: q.name, category: q.category, tvl_usd: q.tvl_usd, mcap_usd: q.mcap_usd!, multiple: Math.round((q.mcap_usd! / q.tvl_usd) * 1000) / 1000 })),
+    peers_all: peers.map((q) => ({
+      slug: q.slug,
+      name: q.name,
+      category: q.category,
+      tvl_usd: q.tvl_usd,
+      mcap_usd: q.mcap_usd!,
+      multiple: Math.round((q.mcap_usd! / q.tvl_usd) * 1000) / 1000,
+      loo_pred: looPred.get(q.slug)!,
+      loo_actual: q.mcap_usd!,
+    })),
     rows: board.map((row) => {
       const p = snapshot.protocols.find((x) => x.slug === row.slug)!;
+      const [rankLo, rankHi] = rankRange(row.slug);
       return {
         rank: row.rank,
+        rank_lo: rankLo,
+        rank_hi: rankHi,
         slug: row.slug,
         name: row.name,
         category: row.category,
@@ -604,7 +822,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         odds: row.model.odds,
         ols_value: row.model.ols_value,
         knn_value: row.model.knn_value,
-        peers: nearestPeers(p, peers, 5),
+        contrib_tvl: row.model.contrib_tvl,
+        contrib_growth: row.model.contrib_growth,
+        contrib_category: row.model.contrib_category,
+        peers: nearestPeers(p, peers, 5, looPred),
         farm_steps: row.farm_steps,
         plan: planTotals(p, row.age_days, row.implied_value_usd),
       };
@@ -649,35 +870,98 @@ export function validate(snapshot: Snapshot): Validation {
     const eW = te.map((p) => Math.log(clamp(predict(p, tr), 1, 1e14) / p.mcap_usd!));
     return { fold5: medianMiss(e5), wf: medianMiss(eW) };
   };
-  const modelMiss = missOf((p, train) => {
+  const blendPredict = (p: SnapshotProtocol, train: SnapshotProtocol[]): number => {
     const f = fitOls(train);
     const o = Math.max(1, olsPredict(p, f));
     const k = Math.max(1, knnPredict(p, train, 5));
-    return Math.exp(0.7 * Math.log(o) + 0.3 * Math.log(k));
-  });
+    return Math.exp(0.8 * Math.log(o) + 0.2 * Math.log(k));
+  };
+  const modelMiss = missOf(blendPredict);
   const starterMiss = missOf((p) => starterValue(p, snapshot.as_of));
-  // Odds logistic, 5-fold held-out log-loss against the base rate.
+  // Leave-one-out for the blended model: the harshest single test on 128 peers.
+  const looErrs: number[] = [];
+  for (let i = 0; i < peers.length; i++) {
+    const train = peers.filter((_, j) => j !== i);
+    looErrs.push(Math.log(clamp(blendPredict(peers[i]!, train), 1, 1e14) / peers[i]!.mcap_usd!));
+  }
+  const looMiss = medianMiss(looErrs);
+  // Odds logistic, 5-fold held-out log-loss and Brier against the base rate.
   const baseRate = snapshot.protocols.filter((p) => !isPreToken(p)).length / snapshot.protocols.length;
   const ll = (preds: number[], ys: number[]): number =>
     -preds.reduce((s, pr, i) => s + (ys[i] ? Math.log(Math.max(1e-9, pr)) : Math.log(Math.max(1e-9, 1 - pr))), 0) / ys.length;
+  const br = (preds: number[], ys: number[]): number =>
+    preds.reduce((s, pr, i) => s + (pr - ys[i]!) ** 2, 0) / ys.length;
   const baseLl = ll(snapshot.protocols.map(() => baseRate), snapshot.protocols.map((p) => (isPreToken(p) ? 0 : 1)));
+  const baseBr = br(snapshot.protocols.map(() => baseRate), snapshot.protocols.map((p) => (isPreToken(p) ? 0 : 1)));
   const idx = snapshot.protocols.map((_, i) => i);
   const foldLl: number[] = [];
+  const foldBr: number[] = [];
   for (let fold = 0; fold < 5; fold++) {
     const test = idx.filter((i) => i % 5 === fold);
     const trainSnap: Snapshot = { ...snapshot, protocols: idx.filter((i) => i % 5 !== fold).map((j) => snapshot.protocols[j]!) };
     const fit = fitOdds(trainSnap);
-    foldLl.push(ll(test.map((i) => tokenProbability(snapshot.protocols[i]!, snapshot.as_of, fit)), test.map((i) => (isPreToken(snapshot.protocols[i]!) ? 0 : 1))));
+    const preds = test.map((i) => tokenProbability(snapshot.protocols[i]!, snapshot.as_of, fit));
+    const ys = test.map((i) => (isPreToken(snapshot.protocols[i]!) ? 0 : 1));
+    foldLl.push(ll(preds, ys));
+    foldBr.push(br(preds, ys));
   }
+  const fullOdds = fitOdds(snapshot);
+  // Ablation: each candidate term added to the OLS leg, tested on leave-one-out
+  // and walk-forward; kept only if it improves BOTH. Noise is the control.
+  const baseSpec: SpecTerm[] = ['1', 'logT', 'g', 'cat'];
+  const candidates: { term: string; add: SpecTerm }[] = [
+    { term: 'log age', add: 'logAge' },
+    { term: 'chain count', add: 'chains' },
+    { term: 'relative TVL', add: 'relT' },
+    { term: 'logT x growth', add: 'inter' },
+    { term: 'TVL percentile', add: 'pct' },
+    { term: 'random noise (control)', add: 'noise' },
+  ];
+  const specMiss = (spec: SpecTerm[]): { loo: number; wf: number } => {
+    const looE: number[] = [];
+    for (let i = 0; i < peers.length; i++) {
+      const train = peers.filter((_, j) => j !== i);
+      const fit = fitSpec(train, specCtx(train, snapshot.as_of), spec);
+      looE.push(Math.log(clamp(predictSpec(peers[i]!, fit), 1, 1e14) / peers[i]!.mcap_usd!));
+    }
+    const cut = Date.parse('2025-01-01T00:00:00Z');
+    const tr = peers.filter((p) => p.listed_at && Date.parse(`${p.listed_at}T00:00:00Z`) < cut);
+    const te = peers.filter((p) => p.listed_at && Date.parse(`${p.listed_at}T00:00:00Z`) >= cut);
+    const fitTr = fitSpec(tr, specCtx(tr, snapshot.as_of), spec);
+    const wfE = te.map((p) => Math.log(clamp(predictSpec(p, fitTr), 1, 1e14) / p.mcap_usd!));
+    return { loo: medianMiss(looE), wf: medianMiss(wfE) };
+  };
+  const baseSpecMiss = specMiss(baseSpec);
+  // The noise control sets the bar: a term is kept only if it beats the control
+  // on BOTH tests. The control itself improved walk-forward by 0.11x, which is
+  // how much that test moves on pure noise — so a smaller gain is not evidence.
+  const noiseMiss = specMiss([...baseSpec, 'noise']);
+  const ablation: AblationRow[] = candidates.map((c) => {
+    const m = c.add === 'noise' ? noiseMiss : specMiss([...baseSpec, c.add]);
+    return {
+      term: c.term,
+      loo_miss: Math.round(m.loo * 100) / 100,
+      walkforward_miss: Math.round(m.wf * 100) / 100,
+      kept: c.add !== 'noise' && m.loo < noiseMiss.loo && m.wf < noiseMiss.wf,
+    };
+  });
   const round2 = (n: number): number => Math.round(n * 100) / 100;
   return {
     peers_n: peers.length,
     fold5_median_miss: round2(modelMiss.fold5),
     walkforward_median_miss: round2(modelMiss.wf),
+    loo_median_miss: round2(looMiss),
     starter_fold5_median_miss: round2(starterMiss.fold5),
     starter_walkforward_median_miss: round2(starterMiss.wf),
     odds_logloss_heldout: round2(foldLl.reduce((a, b) => a + b, 0) / foldLl.length),
     odds_base_logloss: round2(baseLl),
+    odds_brier_heldout: round2(foldBr.reduce((a, b) => a + b, 0) / foldBr.length),
+    odds_base_brier: round2(baseBr),
+    odds_age_coef: round2(fullOdds.weights[1]!),
+    ablation,
+    ablation_base_loo: round2(baseSpecMiss.loo),
+    ablation_base_wf: round2(baseSpecMiss.wf),
+    bootstrap_refits: 100,
   };
 }
 

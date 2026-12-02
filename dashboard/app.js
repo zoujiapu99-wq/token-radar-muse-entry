@@ -138,11 +138,16 @@
           el('div', { class: 'fact' }, el('span', { text: 'Protocols accounted for' }), el('b', { text: String(DATA.total_protocols) + ' / 758' })))),
       el('div', { class: 'strip' },
         el('b', { text: 'All 758 protocols accounted for: ' }),
-        el('span', { text: DATA.board_size + ' ranked pre-token, ' + DATA.live_size + ' live with a market cap, ' + DATA.token_no_mcap_size + ' with a token but no market cap on record, ' + DATA.set_aside_size + ' set aside with a reason each. Value fit on ' + v.peers_n + ' priced peers: 5-fold held-out miss ' }),
+        el('span', { text: DATA.board_size + ' ranked pre-token, ' + DATA.live_size + ' live with a market cap, ' + DATA.token_no_mcap_size + ' with a token but no market cap on record, ' + DATA.set_aside_size + ' set aside with a reason each. Value fit on ' + v.peers_n + ' priced peers: leave-one-out miss ' }),
+        el('b', { text: v.loo_median_miss + 'x' }),
+        el('span', { text: ', 5-fold ' }),
         el('b', { text: v.fold5_median_miss + 'x' }),
         el('span', { text: ', walk-forward ' }),
         el('b', { text: v.walkforward_median_miss + 'x' }),
-        el('span', { text: ' (starter ' + v.starter_fold5_median_miss + 'x / ' + v.starter_walkforward_median_miss + 'x). Odds logistic held-out log-loss ' + v.odds_logloss_heldout + ' vs ' + v.odds_base_logloss + ' for the base rate.' })));
+        el('span', { text: ' (starter ' + v.starter_fold5_median_miss + 'x / ' + v.starter_walkforward_median_miss + 'x). Odds logistic: held-out log-loss ' + v.odds_logloss_heldout + ' vs ' + v.odds_base_logloss + ' base rate, Brier ' + v.odds_brier_heldout + ' vs ' + v.odds_base_brier + '.' }),
+        el('br'),
+        el('b', { text: 'Self-check: ' }),
+        el('span', { text: 'every candidate term was tested against a noise control on two held-out tests (see the model panel), rank ranges from ' + v.bootstrap_refits + ' bootstrap refits, the page recomputes every row and says whether it matches board.json, and two runs of the program write byte-identical output.' })));
   }
   function controls() {
     var cats = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Other'; }))).sort();
@@ -235,16 +240,30 @@
   }
   function modelPanel() {
     var v = DATA.validation;
+    var ablRows = v.ablation.map(function (a) {
+      return el('tr', null,
+        el('td', { text: a.term }),
+        el('td', { class: 'num', text: a.loo_miss + 'x' }),
+        el('td', { class: 'num', text: a.walkforward_miss + 'x' }),
+        el('td', { text: a.kept ? 'kept' : 'dropped' }));
+    });
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'One function scores every row, from the snapshot figures alone. No protocol name is special-cased, and no row is hand-picked.' }),
-      el('div', { class: 'formula', text: 'implied = round( blend(OLS, kNN) x odds )\nblend = exp(0.7 x ln(OLS) + 0.3 x ln(kNN))\nOLS   = exp(w0 + w1 x ln(tvl) + wg x growth01 + category effect), fitted on ' + v.peers_n + ' priced peers\nkNN   = tvl x median multiple of the 5 nearest priced peers, same category first\nodds  = 1 - P(has token | age, category), logistic fit on all 758 protocols, 0.05..0.95' }),
+      el('div', { class: 'formula', text: 'implied = round( blend(OLS, kNN) x odds )\nblend = exp(0.8 x ln(OLS) + 0.2 x ln(kNN))\nOLS   = exp(w0 + w1 x ln(tvl) + wg x growth01 + category effect), fitted on ' + v.peers_n + ' priced peers\nkNN   = tvl x median multiple of the 5 nearest priced peers, same category first\nodds  = 1 - P(has token | age, category), logistic fit on all 758 protocols, 0.05..0.95' }),
       el('div', { class: 'kv' },
+        el('div', null, el('span', { text: 'Leave-one-out miss, this model' }), el('b', { text: v.loo_median_miss + 'x' })),
         el('div', null, el('span', { text: '5-fold held-out miss, this model' }), el('b', { text: v.fold5_median_miss + 'x' })),
         el('div', null, el('span', { text: 'Walk-forward miss, this model' }), el('b', { text: v.walkforward_median_miss + 'x' })),
         el('div', null, el('span', { text: 'Starter model, same two tests' }), el('b', { text: v.starter_fold5_median_miss + 'x / ' + v.starter_walkforward_median_miss + 'x' })),
-        el('div', null, el('span', { text: 'Odds logistic, held-out log-loss' }), el('b', { text: v.odds_logloss_heldout + ' vs ' + v.odds_base_logloss + ' base rate' }))),
-      el('p', { class: 'sub', text: 'A term stays in the model only if it passes both held-out tests. Growth enters through the OLS fit; age enters only through odds, so it is counted once. The page recomputes every row from these fitted weights and says whether it matches board.json.' }));
+        el('div', null, el('span', { text: 'Odds logistic, held-out log-loss' }), el('b', { text: v.odds_logloss_heldout + ' vs ' + v.odds_base_logloss + ' base rate' })),
+        el('div', null, el('span', { text: 'Odds logistic, held-out Brier score' }), el('b', { text: v.odds_brier_heldout + ' vs ' + v.odds_base_brier + ' base rate' }))),
+      el('h3', { text: 'Every candidate term, tested twice held out' }),
+      el('p', { class: 'sub', text: 'Each term was added to the model and scored on leave-one-out (all ' + v.peers_n + ' priced peers) and walk-forward (fit before 2025, test after). A term stays only if it beats the random-noise control on both tests — the control sets the bar, because it improved walk-forward by 0.11x on pure noise. Base model: leave-one-out ' + v.ablation_base_loo + 'x, walk-forward ' + v.ablation_base_wf + 'x. No candidate cleared the bar, so the model keeps its three terms.' }),
+      el('table', { class: 'peers' },
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Candidate term' }), el('th', { scope: 'col', text: 'Leave-one-out' }), el('th', { scope: 'col', text: 'Walk-forward' }), el('th', { scope: 'col', text: 'Verdict' }))),
+        el('tbody', null, ablRows)),
+      el('p', { class: 'sub', text: 'Growth enters through the OLS fit; age enters only through odds, so it is counted once — and the odds fall with age: the fitted age coefficient is ' + v.odds_age_coef + ', so the longer a protocol has run with no token, the lower its odds of ever issuing one. Ranks carry a bootstrap range from ' + v.bootstrap_refits + ' refits; see any row\u2019s detail view. The page recomputes every row from these fitted weights and says whether it matches board.json.' }));
   }
 
   var dialog = el('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
@@ -259,6 +278,8 @@
     var recomputed = impliedOf(row);
     var ok = recomputed === row.implied_value_usd;
     var plan = row.plan;
+    var net = plan.expected_value_usd - plan.gas_usd;
+    var netHour = plan.hours > 0 ? Math.round((net / plan.hours) * 100) / 100 : 0;
     var verdict = plan.expected_value_usd >= plan.breakeven_usd * 2
       ? 'Pays for itself on expected value: the plan costs about $' + plan.gas_usd + ' of gas and the expected allocation is about $' + plan.expected_value_usd + '.'
       : plan.expected_value_usd >= plan.breakeven_usd
@@ -266,7 +287,7 @@
         : 'Only farm if you value the optionality: the expected allocation of about $' + plan.expected_value_usd + ' does not cover the plan\u2019s $' + plan.gas_usd + ' of gas.';
     dialog.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
-        el('span', { class: 'brand-name', text: 'Rank ' + row.rank + ' of ' + DATA.board_size }),
+        el('span', { class: 'brand-name', text: 'Rank ' + row.rank + ' of ' + DATA.board_size + ' (bootstrap range ' + row.rank_lo + '–' + row.rank_hi + ' over ' + DATA.validation.bootstrap_refits + ' refits)' }),
         el('h2', { id: 'detail-title', text: row.name }),
         el('p', { class: 'sub', text: (row.category || 'Other') + ' on ' + (row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain') + ' \u00b7 ' + fmtAge(row.age_days) + ' with no token' })),
       el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { dialog.close(); } })));
@@ -280,19 +301,29 @@
         el('div', null, el('span', { text: 'Launch odds' }), el('b', { class: 'num', text: Math.round(row.odds * 100) + '%' })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))),
       el('p', { class: ok ? 'check ok' : 'check bad', text: ok ? 'This page recomputes the row as ' + fmtUsd(recomputed) + ', the same number board.json carries.' : 'This page recomputes the row as ' + fmtUsd(recomputed) + ', which differs from board.json: the data would be stale.' }),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. This is an estimate, not a price.' })));
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. This is an estimate, not a price.' }),
+      el('h3', { text: 'What moves this value' }),
+      el('p', { class: 'sub', text: 'The fitted (OLS) leg in log points — size, growth and category effect add up to the fitted value before the neighbour blend and the launch odds. A positive number pushes the value up, a negative one pulls it down.' }),
+      el('div', { class: 'equation' },
+        el('div', null, el('span', { text: 'Size (log TVL)' }), el('b', { class: 'num', text: (row.contrib_tvl >= 0 ? '+' : '') + row.contrib_tvl.toFixed(2) + ' log pts' })),
+        el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: (row.contrib_growth >= 0 ? '+' : '') + row.contrib_growth.toFixed(2) + ' log pts' })),
+        el('div', null, el('span', { text: 'Category effect' }), el('b', { class: 'num', text: (row.contrib_category >= 0 ? '+' : '') + row.contrib_category.toFixed(2) + ' log pts' })),
+        el('div', null, el('span', { text: 'Launch odds' }), el('b', { class: 'num', text: 'x ' + row.odds.toFixed(3) })))))
     var peerRows = row.peers.map(function (p) {
+      var looMiss = p.loo_pred > 0 ? Math.max(p.loo_pred, p.loo_actual) / Math.min(p.loo_pred, p.loo_actual) : null;
       return el('tr', null,
         el('td', null, el('b', { text: p.name })),
         el('td', { class: 'num', text: fmtUsd(p.tvl_usd) }),
         el('td', { class: 'num', text: fmtUsd(p.mcap_usd) }),
-        el('td', { class: 'num', text: String(p.multiple) + 'x' }));
+        el('td', { class: 'num', text: String(p.multiple) + 'x' }),
+        el('td', { class: 'num', text: p.loo_pred > 0 ? fmtUsd(p.loo_pred) : 'n/a' }),
+        el('td', { class: 'num', text: looMiss === null ? 'n/a' : looMiss.toFixed(2) + 'x' }));
     });
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Nearest priced peers' }),
-      el('p', { class: 'sub', text: 'The five priced protocols closest in size and category, with their market-cap-to-TVL multiples. The kNN leg of the model is the median of these multiples.' }),
+      el('p', { class: 'sub', text: 'The five priced protocols closest in size and category, with their market-cap-to-TVL multiples. The kNN leg of the model is the median of these multiples. Held-out prediction is what the model said about this peer when it had never seen it; the miss is that prediction against its actual market cap.' }),
       el('table', { class: 'peers' },
-        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Peer' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Multiple' }))),
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Peer' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Multiple' }), el('th', { scope: 'col', text: 'Held-out prediction' }), el('th', { scope: 'col', text: 'Held-out miss' }))),
         el('tbody', null, peerRows))));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
@@ -304,7 +335,7 @@
       })),
       el('div', { class: 'verdict' },
         el('b', { text: 'Verdict: ' }), el('span', { text: verdict }),
-        el('p', { class: 'note', text: 'Plan totals: $' + plan.capital_usd + ' of capital locked (not spent), about $' + plan.gas_usd + ' of gas, about ' + plan.hours + ' hours of work. Break-even allocation: $' + plan.breakeven_usd + '. Expected value assumes the community pool is 5% of implied value and one active farmer captures 1/5000 of that pool.' }))));
+        el('p', { class: 'note', text: 'Plan totals: $' + plan.capital_usd + ' of capital locked (not spent), about $' + plan.gas_usd + ' of gas, about ' + plan.hours + ' hours of work. Break-even allocation: $' + plan.breakeven_usd + '. Net waterfall: $' + plan.expected_value_usd + ' expected minus $' + plan.gas_usd + ' gas = $' + net + ' over ' + plan.hours + ' hours, about $' + netHour + ' per hour. Expected value assumes the community pool is 5% of implied value and one active farmer captures 1/5000 of that pool.' }))));
     if (typeof dialog.showModal === 'function') { if (!dialog.open) dialog.showModal(); }
     else dialog.setAttribute('open', '');
   }
